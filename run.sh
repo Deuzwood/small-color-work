@@ -1,8 +1,11 @@
-#!/usr/bin/sh
-path="src/files"
+#!/usr/bin/env bash
+# run from the repository root, wherever the script is called from
+cd "$(dirname "$0")" || exit 1
+
+path="output"
 
 rm -rf $path
-mkdir $path
+mkdir -p $path
 
 # set colors to test
 colors=("base" "primary" "secondary" "tertiary" "all")

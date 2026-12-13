@@ -5,7 +5,8 @@ import json
 import math
 import time
 
-from utils.color_utils import getAllColors, relativeLuminance, color2hex, colors, colors_dic, rgb2hex
+from utils.color_utils import getAllColors, relativeLuminance, color2hex, colors, colors_dic, rgb2hex, \
+    toRgb, apcaY, apcaContrast, apcaLevel, APCA_LEVELS
 
 args = None
 
@@ -19,48 +20,63 @@ def checkWcagCompliance(contrast):
         return "None"
 
 
-def calculateContrast(color1, color2):
-    if (isinstance(color1, str)):
-        color1 = colors_dic[color1]
-    if (isinstance(color2, str)):
-        color2 = colors_dic[color2]
-
-    luminance1 = relativeLuminance(*color1)
-    luminance2 = relativeLuminance(*color2)
-    contrast = (max(luminance1, luminance2) + 0.05) / \
+def contrastFromLuminance(luminance1, luminance2):
+    return (max(luminance1, luminance2) + 0.05) / \
         (min(luminance1, luminance2) + 0.05)
 
-    return contrast
+
+def calculateContrast(color1, color2):
+    luminance1 = relativeLuminance(*toRgb(color1))
+    luminance2 = relativeLuminance(*toRgb(color2))
+    return contrastFromLuminance(luminance1, luminance2)
 
 
 def testColors(backgroundColors, foregroundColors):
+    # foreground luminances are computed once, not once per background
+    foregrounds = []
+    for foregroundColor in foregroundColors:
+        rgb = toRgb(foregroundColor)
+        foregrounds.append(
+            (foregroundColor, relativeLuminance(*rgb), apcaY(*rgb)))
+
     results = []
-    for i in range(0, len(backgroundColors)):
-        color = backgroundColors[i]
+    for color in backgroundColors:
+        bgLuminance = relativeLuminance(*color)
+        bgY = apcaY(*color)
+
         bestColor = None
-        contrast = None
+        bestContrast = None
+        apcaBestColor = None
+        apcaBestLc = None
         # test with all foreground colors
-        for j in range(0, len(foregroundColors)):
-            foregroundColor = foregroundColors[j]
-            contrast = calculateContrast(color, foregroundColor)
+        for foregroundColor, fgLuminance, fgY in foregrounds:
+            contrast = contrastFromLuminance(bgLuminance, fgLuminance)
+            lc = apcaContrast(fgY, bgY)  # text first, background second
             if (args.verbose):
                 print("Testing color " + str(
                     rgb2hex(color)) + " with color " + str(color2hex(foregroundColor)) +
-                    " (" + str(contrast) + ")")
+                    " (" + str(contrast) + ", Lc " + str(lc) + ")")
 
+            # ties keep the first foreground color
             if (bestColor == None or contrast > bestContrast):
                 bestColor = foregroundColor
                 bestContrast = contrast
+            if (apcaBestColor == None or abs(lc) > abs(apcaBestLc)):
+                apcaBestColor = foregroundColor
+                apcaBestLc = lc
 
-        compliance = checkWcagCompliance(bestContrast)
         results.append({"color": color, "bestColor": bestColor,
-                       "contrast": bestContrast, "compliance": compliance})
+                        "contrast": bestContrast,
+                        "compliance": checkWcagCompliance(bestContrast),
+                        "apcaBestColor": apcaBestColor,
+                        "apcaLc": abs(apcaBestLc),
+                        "apcaLevel": apcaLevel(apcaBestLc)})
     return results
 
 
 def main(colorsToTest, increment):
-    # create array of all colors
-    colors = getAllColors()
+    # create array of all colors of the grid
+    colors = getAllColors(increment)
 
     results = testColors(colors, colorsToTest)
     rapport = {}
@@ -69,6 +85,12 @@ def main(colorsToTest, increment):
     numAAA = 0
     numAA = 0
     testedColors = {}
+
+    minLc = None
+    maxLc = None
+    apcaLevels = {level: 0 for level in APCA_LEVELS + ["None"]}
+    apcaColors = {}
+    same = 0
 
     for result in results:
         if (result["contrast"] < minContrast):
@@ -86,6 +108,17 @@ def main(colorsToTest, increment):
         else:
             testedColors[result["bestColor"]] += 1
 
+        # APCA
+        if (minLc == None or result["apcaLc"] < minLc):
+            minLc = result["apcaLc"]
+        if (maxLc == None or result["apcaLc"] > maxLc):
+            maxLc = result["apcaLc"]
+        apcaLevels[result["apcaLevel"]] += 1
+        apcaHex = color2hex(result["apcaBestColor"])
+        apcaColors[apcaHex] = apcaColors.get(apcaHex, 0) + 1
+        if (color2hex(result["bestColor"]) == apcaHex):
+            same += 1
+
     if (args.verbose):
         print("Number of colors that are compliant with level AAA: " + str(numAAA))
         print("Number of colors that are compliant with level AA: " + str(numAA))
@@ -93,6 +126,11 @@ def main(colorsToTest, increment):
               str(len(results) - numAAA - numAA))
         print("Min contrast: " + str(minContrast))
         print("Max contrast: " + str(maxContrast))
+        print("APCA min |Lc|: " + str(minLc))
+        print("APCA max |Lc|: " + str(maxLc))
+        print("APCA levels: " + str(apcaLevels))
+        print("WCAG and APCA agree on " + str(same) + " / " +
+              str(len(results)) + " colors")
 
     rapport["contrast"] = {"min": round(
         minContrast, 2), "max": round(maxContrast, 2)}
@@ -112,20 +150,34 @@ def main(colorsToTest, increment):
     rapport["colors"] = {"tested": len(
         results), "total": int(math.pow(256, 3))}
 
+    rapport["apca"] = {
+        "lc": {"min": round(minLc, 1), "max": round(maxLc, 1)},
+        "levels": apcaLevels,
+        "bestColors": apcaColors
+    }
+    rapport["agreement"] = {"same": same, "different": len(results) - same}
+
     writeResults(results)
     writeRapport(rapport)
 
 
 def writeResults(results):
     with open(args.output + ".csv", 'w', newline='') as csvfile:
-        fieldnames = ['color', 'bestColor', 'contrast', 'compliance']
+        # the first four columns are kept unchanged for existing consumers
+        fieldnames = ['color', 'bestColor', 'contrast', 'compliance',
+                      'apcaBestColor', 'apcaLc', 'apcaLevel']
         writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
         writer.writeheader()
         for result in results:
-            result["color"] = color2hex(result["color"])
-            result["bestColor"] = color2hex(result["bestColor"])
-            result["contrast"] = round(result["contrast"], 2)
-            writer.writerow(result)
+            writer.writerow({
+                "color": color2hex(result["color"]),
+                "bestColor": color2hex(result["bestColor"]),
+                "contrast": round(result["contrast"], 2),
+                "compliance": result["compliance"],
+                "apcaBestColor": color2hex(result["apcaBestColor"]),
+                "apcaLc": round(result["apcaLc"], 1),
+                "apcaLevel": result["apcaLevel"]
+            })
 
 
 def writeRapport(rapport):
@@ -146,12 +198,15 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
+    if (args.step < 1 or args.step > 255):
+        parser.error("the step must be between 1 and 255")
+
     try:
         args.colors = colors[args.colors]
     except KeyError:
         print("Argument " + str(args.colors) + " is not valid")
-        print("Valid arguments are: " + str(colors.keys()))
-        exit()
+        print("Valid arguments are: " + str(list(colors.keys())))
+        exit(1)
 
     if (args.verbose):
         print("Running with colors " + str(args.colors) + " and step " +
